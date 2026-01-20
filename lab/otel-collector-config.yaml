@@ -1,0 +1,72 @@
+# OTel Collector Config for Bouncer Lab
+# Routes telemetry from OTel Demo → Bouncer
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch:
+    timeout: 1s
+    send_batch_size: 1024
+
+  # Add resource attributes for tracking
+  resource:
+    attributes:
+      - key: bouncer.lab
+        value: "true"
+        action: upsert
+
+exporters:
+  # Send to Bouncer (the gatekeeper)
+  otlp/bouncer:
+    endpoint: bouncer:4317
+    tls:
+      insecure: true
+
+  # Direct to Jaeger (for baseline comparison)
+  otlp/jaeger-direct:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+  # Debug logging
+  debug:
+    verbosity: basic
+    sampling_initial: 5
+    sampling_thereafter: 200
+
+service:
+  pipelines:
+    # Main pipeline - through Bouncer
+    traces:
+      receivers: [otlp]
+      processors: [batch, resource]
+      exporters: [otlp/bouncer]
+
+    # Baseline pipeline - direct to Jaeger (disabled by default)
+    # Uncomment to compare with/without Bouncer
+    # traces/baseline:
+    #   receivers: [otlp]
+    #   processors: [batch]
+    #   exporters: [otlp/jaeger-direct]
+
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp/bouncer]
+
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp/bouncer]
+
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      address: 0.0.0.0:8888

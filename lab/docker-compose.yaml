@@ -1,0 +1,210 @@
+# Telemetry Bouncer Lab
+# Tests Bouncer with OpenTelemetry Demo
+#
+# Usage: docker compose up -d
+
+services:
+  # ============================================
+  # BOUNCER - The Gatekeeper
+  # ============================================
+  bouncer:
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile.bouncer
+    ports:
+      - "4317:4317"   # OTLP gRPC receiver
+      - "4318:4318"   # OTLP HTTP receiver
+      - "9090:9090"   # Dashboard/metrics
+    volumes:
+      - ./bouncer-config.yaml:/app/bouncer.yaml:ro
+      - ../prompts:/app/prompts:ro
+    environment:
+      - BOUNCER_MODE=proxy
+      - BOUNCER_UPSTREAM=jaeger:4317
+      - BOUNCER_LOG_LEVEL=info
+    depends_on:
+      - jaeger
+    networks:
+      - bouncer-net
+
+  # ============================================
+  # JAEGER - What Survives the Bouncer
+  # ============================================
+  jaeger:
+    image: jaegertracing/all-in-one:1.54
+    ports:
+      - "16686:16686"  # Jaeger UI
+      - "14317:4317"   # OTLP gRPC (direct, for comparison)
+      - "14318:4318"   # OTLP HTTP (direct, for comparison)
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    networks:
+      - bouncer-net
+
+  # ============================================
+  # OTEL COLLECTOR - Routes Demo → Bouncer
+  # ============================================
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.96.0
+    command: ["--config=/etc/otel-collector-config.yaml"]
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otel-collector-config.yaml:ro
+    ports:
+      - "4319:4317"   # OTLP gRPC (receives from demo)
+    depends_on:
+      - bouncer
+    networks:
+      - bouncer-net
+
+  # ============================================
+  # OTEL DEMO - Astronomy Shop (subset)
+  # ============================================
+
+  # Frontend - generates user traffic
+  frontend:
+    image: ghcr.io/open-telemetry/demo:1.8.0-frontend
+    ports:
+      - "8080:8080"
+    environment:
+      - FRONTEND_PORT=8080
+      - FRONTEND_ADDR=:8080
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+      - OTEL_SERVICE_NAME=frontend
+      - PUBLIC_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:4319
+    depends_on:
+      - otel-collector
+      - productcatalogservice
+      - cartservice
+      - checkoutservice
+    networks:
+      - bouncer-net
+
+  # Product Catalog - lots of reads
+  productcatalogservice:
+    image: ghcr.io/open-telemetry/demo:1.8.0-productcatalogservice
+    environment:
+      - PRODUCT_CATALOG_SERVICE_PORT=3550
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+      - OTEL_SERVICE_NAME=productcatalogservice
+    networks:
+      - bouncer-net
+
+  # Cart Service - Redis-backed
+  cartservice:
+    image: ghcr.io/open-telemetry/demo:1.8.0-cartservice
+    environment:
+      - CART_SERVICE_PORT=7070
+      - REDIS_ADDR=redis:6379
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+      - OTEL_SERVICE_NAME=cartservice
+    depends_on:
+      - redis
+    networks:
+      - bouncer-net
+
+  # Checkout Service - complex flow
+  checkoutservice:
+    image: ghcr.io/open-telemetry/demo:1.8.0-checkoutservice
+    environment:
+      - CHECKOUT_SERVICE_PORT=5050
+      - CART_SERVICE_ADDR=cartservice:7070
+      - CURRENCY_SERVICE_ADDR=currencyservice:7001
+      - EMAIL_SERVICE_ADDR=emailservice:6060
+      - PAYMENT_SERVICE_ADDR=paymentservice:50051
+      - PRODUCT_CATALOG_SERVICE_ADDR=productcatalogservice:3550
+      - SHIPPING_SERVICE_ADDR=shippingservice:50050
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+      - OTEL_SERVICE_NAME=checkoutservice
+    depends_on:
+      - cartservice
+      - currencyservice
+      - emailservice
+      - paymentservice
+      - productcatalogservice
+      - shippingservice
+    networks:
+      - bouncer-net
+
+  # Currency Service
+  currencyservice:
+    image: ghcr.io/open-telemetry/demo:1.8.0-currencyservice
+    environment:
+      - CURRENCY_SERVICE_PORT=7001
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+      - OTEL_SERVICE_NAME=currencyservice
+    networks:
+      - bouncer-net
+
+  # Email Service
+  emailservice:
+    image: ghcr.io/open-telemetry/demo:1.8.0-emailservice
+    environment:
+      - EMAIL_SERVICE_PORT=6060
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+      - OTEL_SERVICE_NAME=emailservice
+    networks:
+      - bouncer-net
+
+  # Payment Service
+  paymentservice:
+    image: ghcr.io/open-telemetry/demo:1.8.0-paymentservice
+    environment:
+      - PAYMENT_SERVICE_PORT=50051
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+      - OTEL_SERVICE_NAME=paymentservice
+    networks:
+      - bouncer-net
+
+  # Shipping Service
+  shippingservice:
+    image: ghcr.io/open-telemetry/demo:1.8.0-shippingservice
+    environment:
+      - SHIPPING_SERVICE_PORT=50050
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+      - OTEL_SERVICE_NAME=shippingservice
+    networks:
+      - bouncer-net
+
+  # Redis for cart
+  redis:
+    image: redis:7-alpine
+    networks:
+      - bouncer-net
+
+  # ============================================
+  # LOAD GENERATOR - Simulates users
+  # ============================================
+  loadgenerator:
+    image: ghcr.io/open-telemetry/demo:1.8.0-loadgenerator
+    environment:
+      - LOCUST_WEB_PORT=8089
+      - LOCUST_USERS=10
+      - LOCUST_SPAWN_RATE=1
+      - LOCUST_HOST=http://frontend:8080
+      - LOCUST_HEADLESS=false
+      - LOCUST_AUTOSTART=true
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+      - OTEL_SERVICE_NAME=loadgenerator
+      - PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
+    ports:
+      - "8089:8089"   # Locust UI
+    depends_on:
+      - frontend
+    networks:
+      - bouncer-net
+
+  # ============================================
+  # PROMETHEUS - Bouncer metrics
+  # ============================================
+  prometheus:
+    image: prom/prometheus:v2.50.0
+    ports:
+      - "9091:9090"
+    volumes:
+      - ./prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+    networks:
+      - bouncer-net
+
+networks:
+  bouncer-net:
+    driver: bridge

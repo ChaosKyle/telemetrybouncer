@@ -1,0 +1,16 @@
+# Prometheus config for Bouncer Lab
+# Scrapes bouncer metrics
+
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: 'bouncer'
+    static_configs:
+      - targets: ['bouncer:9090']
+    metrics_path: /metrics
+
+  - job_name: 'otel-collector'
+    static_configs:
+      - targets: ['otel-collector:8888']

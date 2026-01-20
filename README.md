@@ -79,6 +79,31 @@ git commit -m "your changes"
 
 See [docs/devsecops.md](docs/devsecops.md) for full documentation.
 
+## Lab: See It In Action
+
+**Test Bouncer with real telemetry from OpenTelemetry Demo.**
+
+```bash
+cd lab
+./start.sh
+
+# Open in browser:
+# - http://localhost:8080  - OTel Demo (generate traffic)
+# - http://localhost:9090  - Bouncer dashboard (watch savings)
+# - http://localhost:16686 - Jaeger (what survived)
+
+# Generate load and check savings
+./generate_load.sh 60
+./check_savings.sh
+
+# Clean up
+./stop.sh
+```
+
+Watch your observability bill get shredded in real-time. Expected savings: **80-95%**.
+
+See [lab/README.md](lab/README.md) for full lab documentation.
+
 ## Philosophy
 
 **You own the data. Not Datadog. Not New Relic. Not Grafana Cloud. Not us. YOU.**

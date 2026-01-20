@@ -1,0 +1,117 @@
+# Bouncer Lab Configuration
+# Tuned for OTel Demo noise reduction
+
+llm:
+  # LLM disabled for lab - pure rule-based bouncing
+  endpoint: ""
+  model: ""
+  api_key: ""
+
+rules:
+  # Aggressiveness 1-10 (8 = aggressive noise reduction)
+  aggressive: 8
+
+  # Local buffer before flush
+  max_buffer_mb: 256
+
+  # Drop DEBUG/TRACE logs
+  min_log_level: 20
+
+  # Patterns to ALWAYS bounce (noise gate)
+  always_bounce:
+    # Health checks - pure noise
+    - "health"
+    - "healthz"
+    - "ready"
+    - "readiness"
+    - "liveness"
+    - "kube-probe"
+    - "/health"
+    - "/ready"
+
+    # Static assets - nobody cares
+    - "favicon"
+    - "\\.ico$"
+    - "\\.css$"
+    - "\\.js$"
+    - "\\.png$"
+    - "\\.jpg$"
+    - "\\.svg$"
+    - "\\.woff"
+
+    # Preflight - CORS noise
+    - "OPTIONS /"
+    - "OPTIONS"
+
+    # Kubernetes noise
+    - "kubernetes"
+    - "kube-system"
+    - "kubelet"
+
+    # gRPC health
+    - "grpc.health"
+    - "HealthCheck"
+
+    # Common debug noise
+    - "DEBUG"
+    - "TRACE"
+    - "cache.hit"
+    - "cache.miss"
+    - "redis.get"
+    - "redis.set"
+
+    # OTel Demo specific noise
+    - "hipstershop"
+    - "GetSupportedCurrencies"
+    - "GetProduct"
+    - "ListProducts"
+    - "GetCart"
+    - "Convert"
+
+  # Patterns to ALWAYS allow (VIP list)
+  always_allow:
+    - "ERROR"
+    - "FATAL"
+    - "WARN"
+    - "panic"
+    - "exception"
+    - "Exception"
+    - "crash"
+    - "timeout"
+    - "failed"
+    - "failure"
+    - "PlaceOrder"
+    - "Checkout"
+    - "Payment"
+    - "500"
+    - "502"
+    - "503"
+    - "504"
+
+exporters:
+  - name: "otlp"
+    config:
+      endpoint: "${BOUNCER_UPSTREAM:-jaeger:4317}"
+      insecure: true
+
+features:
+  sanitize: true
+  buffer_enabled: true
+  metrics_port: 9090
+
+  # Sampling for repetitive spans
+  sampling:
+    enabled: true
+    # Keep 1% of repetitive patterns
+    repetitive_rate: 0.01
+    # Always keep first occurrence
+    first_occurrence: true
+    # Time window for dedup (seconds)
+    dedup_window: 60
+
+  # Span filtering
+  spans:
+    # Drop spans shorter than this (microseconds)
+    min_duration_us: 1000
+    # Always keep spans longer than this (milliseconds)
+    slow_threshold_ms: 1000
