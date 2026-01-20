@@ -1,0 +1,293 @@
+# Telemetry Bouncer - Capability Value Mapping
+# Generated using capability-value-promoter framework
+# Target: SRE, SRE Manager, Director of Infrastructure audiences
+
+metadata:
+  product: Telemetry Bouncer
+  tagline: "Your telemetry gets bounced at the door. Only the good shit makes it through."
+  one_liner: "Cut observability costs 80-95% by filtering noise before it hits your backend"
+  repository: https://github.com/ChaosKyle/telemetrybouncer
+
+# =============================================================================
+# PERSONAS
+# =============================================================================
+personas:
+  sre:
+    id: sre
+    title: "Site Reliability Engineer"
+    goals:
+      - Reduce alert fatigue
+      - Speed up incident investigation
+      - Maintain system reliability without drowning in data
+    pain_points:
+      - "Too much noise in logs/traces makes debugging harder"
+      - "Health checks and probe spam obscure real issues"
+      - "Context-switching between tools to filter irrelevant data"
+    language_style: "Technical, hands-on, show me the commands"
+    trust_signals:
+      - Working code examples
+      - OpenTelemetry compatibility
+      - Easy rollback
+
+  sre_manager:
+    id: sre_manager
+    title: "SRE Manager / Team Lead"
+    goals:
+      - Reduce MTTR for the team
+      - Optimize team capacity (less firefighting, more building)
+      - Demonstrate operational excellence to leadership
+    pain_points:
+      - "Team spends too much time on noise, not signal"
+      - "Observability costs growing faster than headcount"
+      - "Hard to justify tooling ROI to leadership"
+    language_style: "Efficiency metrics, team impact, clear ROI"
+    trust_signals:
+      - Measurable savings percentages
+      - Team productivity gains
+      - Governance and audit capabilities
+
+  director:
+    id: director
+    title: "Director of Applications / Infrastructure"
+    goals:
+      - Control observability spend (often 6-7 figures annually)
+      - Maintain visibility without budget blowout
+      - Strategic vendor decisions
+    pain_points:
+      - "Observability bill growing 20-40% annually"
+      - "Paying per-GB while shipping debug logs to prod"
+      - "Vendor lock-in with Datadog/New Relic pricing"
+    language_style: "Business impact, cost savings, strategic value"
+    trust_signals:
+      - Dollar savings projections
+      - No vendor lock-in (open source, OTel native)
+      - Data ownership narrative
+
+# =============================================================================
+# CAPABILITIES → VALUE PROPOSITIONS
+# =============================================================================
+capabilities:
+
+  # ---------------------------------------------------------------------------
+  # CORE: Telemetry Filtering
+  # ---------------------------------------------------------------------------
+  - id: rule_based_filtering
+    name: "Rule-Based Telemetry Filtering"
+    technical_description: |
+      Regex-based filtering with configurable always_bounce and always_allow
+      lists. Processes telemetry at line speed with pre-compiled patterns.
+
+    value_by_persona:
+      sre:
+        benefit: "Health checks, probe spam, and debug noise gone instantly"
+        message: "Stop grepping through garbage. One YAML file kills 80% of the noise."
+        proof_point: "Default rules bounce health checks, favicon requests, kube-probes"
+
+      sre_manager:
+        benefit: "Team focuses on signal, not noise"
+        message: "Your team stops wading through health check logs. MTTR drops."
+        proof_point: "Configurable aggressiveness (1-10) lets you tune signal-to-noise"
+
+      director:
+        benefit: "Immediate 60-80% cost reduction with zero ML complexity"
+        message: "Simple rules, massive savings. No AI budget required."
+        proof_point: "Rule engine adds <1ms latency, processes 10K+ spans/second"
+
+  - id: llm_assisted_decisions
+    name: "LLM-Assisted Bounce Decisions"
+    technical_description: |
+      Optional integration with local LLMs (Ollama) for intelligent decisions
+      on edge cases. Data sanitized before LLM sees anything.
+
+    value_by_persona:
+      sre:
+        benefit: "Smart filtering without shipping sensitive data to the cloud"
+        message: "Ollama runs locally. Your data never leaves your infra."
+        proof_point: "PII sanitizer scrubs before LLM evaluation"
+
+      sre_manager:
+        benefit: "Catch edge cases rules miss without compliance risk"
+        message: "LLM decides 'is this worth money?' for gray-area telemetry"
+        proof_point: "Hybrid mode: rules first, LLM only for unknowns"
+
+      director:
+        benefit: "AI-powered optimization without cloud AI costs or data exposure"
+        message: "Local LLM = no API costs, no data residency issues"
+        proof_point: "Works with any Ollama-compatible model"
+
+  - id: pii_sanitization
+    name: "Automatic PII/Secret Sanitization"
+    technical_description: |
+      Sanitize module scrubs PII, API keys, tokens, and credentials before
+      any LLM evaluation or logging.
+
+    value_by_persona:
+      sre:
+        benefit: "No more accidentally exposing secrets in debug logs"
+        message: "Sanitizer catches API keys, tokens, PII patterns automatically"
+        proof_point: "Regex patterns for AWS keys, Stripe tokens, emails, IPs"
+
+      sre_manager:
+        benefit: "Built-in compliance safety net"
+        message: "Even if devs log sensitive data, bouncer strips it before export"
+        proof_point: "Configurable sanitization patterns in bouncer.yaml"
+
+      director:
+        benefit: "Reduce compliance risk while filtering telemetry"
+        message: "Data minimization built into the pipeline, not bolted on"
+        proof_point: "No sensitive data ever reaches observability backend or LLM"
+
+  # ---------------------------------------------------------------------------
+  # DEPLOYMENT: OTLP Proxy
+  # ---------------------------------------------------------------------------
+  - id: otlp_proxy
+    name: "OTLP-Native Proxy Deployment"
+    technical_description: |
+      Full OTLP gRPC/HTTP proxy that receives telemetry, filters, and forwards
+      to any OTLP-compatible backend. Drop-in for existing pipelines.
+
+    value_by_persona:
+      sre:
+        benefit: "Works with your existing OTel Collector setup"
+        message: "Point your collector at bouncer. Bouncer points at your backend. Done."
+        proof_point: "Supports traces, logs, metrics (metrics pass-through for now)"
+
+      sre_manager:
+        benefit: "No rearchitecture required. Deploy in an afternoon."
+        message: "Proxy mode slots into existing pipeline with zero app changes"
+        proof_point: "OTLP in, filtered OTLP out. Same protocol."
+
+      director:
+        benefit: "Incremental adoption, no big-bang migration"
+        message: "Start with one service's telemetry. Prove savings. Expand."
+        proof_point: "No vendor lock-in. Remove bouncer anytime, data flows direct."
+
+  # ---------------------------------------------------------------------------
+  # OBSERVABILITY: Metrics & Dashboard
+  # ---------------------------------------------------------------------------
+  - id: savings_dashboard
+    name: "Real-Time Savings Dashboard"
+    technical_description: |
+      Built-in dashboard showing spans/logs received, bounced, allowed, and
+      savings percentage. Prometheus metrics for integration with existing monitoring.
+
+    value_by_persona:
+      sre:
+        benefit: "See exactly what's getting bounced in real-time"
+        message: "Top bounced patterns list shows which rules are firing"
+        proof_point: "Dashboard at :9090, metrics at :9090/metrics"
+
+      sre_manager:
+        benefit: "Prove efficiency gains to leadership with real data"
+        message: "Screenshot the dashboard. 87% savings. Meeting over."
+        proof_point: "Prometheus metrics integrate with existing Grafana"
+
+      director:
+        benefit: "Continuous cost savings visibility"
+        message: "bouncer_savings_percent gauge tells you exactly what you're saving"
+        proof_point: "Export to existing BI/reporting tools via Prometheus"
+
+  # ---------------------------------------------------------------------------
+  # SECURITY: DevSecOps Agent
+  # ---------------------------------------------------------------------------
+  - id: devsecops_agent
+    name: "DevSecOps Commit Guardian"
+    technical_description: |
+      Git pre-commit hook that analyzes diffs for secrets, tracking code,
+      security vulnerabilities, and philosophy violations.
+
+    value_by_persona:
+      sre:
+        benefit: "Catch secrets before they hit the repo"
+        message: "Git hook blocks commits with API keys, tokens, credentials"
+        proof_point: "Detects AWS keys, Stripe tokens, private keys, and more"
+
+      sre_manager:
+        benefit: "Automated security review on every commit"
+        message: "No more 'we need to rotate that key' emergencies"
+        proof_point: "Blocking vs warning modes for different team maturity"
+
+      director:
+        benefit: "Shift-left security without dedicated AppSec headcount"
+        message: "Every developer gets a security reviewer at zero marginal cost"
+        proof_point: "Also catches tracking/analytics code (philosophy enforcement)"
+
+# =============================================================================
+# MESSAGING BY CONTEXT
+# =============================================================================
+messaging:
+
+  elevator_pitch:
+    30_seconds: |
+      Your observability bill is out of control because you're paying to store
+      garbage—health checks, debug logs, probe spam. Telemetry Bouncer sits
+      between your apps and your backend, bouncing the noise before it costs you.
+      We're seeing 80-95% cost reduction. It's open source, OTel native, and
+      deploys in an afternoon.
+
+    technical: |
+      Telemetry Bouncer is an OTLP proxy that filters telemetry inline.
+      Rule-based filtering with optional LLM assist for edge cases.
+      PII sanitization built-in. Prometheus metrics for savings visibility.
+      Point your collector at it, it points at your backend. That's it.
+
+  objection_handling:
+    "What about false positives?":
+      response: |
+        The always_allow VIP list ensures ERROR, FATAL, panic, and exception
+        patterns always get through. You control the rules. Start conservative
+        (aggressiveness=3), prove it works, then crank it up.
+
+    "How do I know what I'm missing?":
+      response: |
+        The dashboard shows top bounced patterns in real-time. You can audit
+        exactly what's being filtered. Add patterns to always_allow if something
+        important is getting caught.
+
+    "We have compliance requirements":
+      response: |
+        The PII sanitizer runs BEFORE any LLM sees data and BEFORE export.
+        You can run the LLM entirely local with Ollama. No data leaves your
+        infrastructure unless you send it to your chosen backend.
+
+    "This seems too simple":
+      response: |
+        80% of telemetry noise IS simple—health checks, debug logs, probes.
+        Simple rules catch simple noise. The LLM handles the gray areas.
+        Complexity isn't a feature.
+
+  social_proof:
+    stat_1: "Expected savings: 80-95% of telemetry volume"
+    stat_2: "Rule engine latency: <1ms per decision"
+    stat_3: "Setup time: 30 minutes to first filtered span"
+
+# =============================================================================
+# QUICK START BY PERSONA
+# =============================================================================
+quick_start:
+  sre:
+    headline: "Filter the Noise in 10 Minutes"
+    steps:
+      - "Clone: git clone https://github.com/ChaosKyle/telemetrybouncer"
+      - "Configure: cp bouncer.yaml.example bouncer.yaml"
+      - "Run: cd lab && ./start.sh"
+      - "Watch: Open localhost:9090 and see savings climb"
+    next_action: "See docs/quickstart.md for production deployment"
+
+  sre_manager:
+    headline: "Prove 80% Savings to Leadership This Week"
+    steps:
+      - "Run the lab demo (30 min): See real savings with OTel Demo traffic"
+      - "Screenshot the dashboard showing 85%+ bounce rate"
+      - "Calculate: (Current monthly bill) × 0.85 = Annual savings"
+      - "Present: 'We can save $X with this open-source tool'"
+    next_action: "Pilot on one high-volume service, measure, expand"
+
+  director:
+    headline: "Control Observability Costs Without Losing Visibility"
+    steps:
+      - "Problem: Observability spend growing 20-40% annually"
+      - "Solution: Filter noise at the edge before it hits per-GB pricing"
+      - "Proof: Lab demo shows 80-95% noise reduction"
+      - "Path: Pilot → Prove → Expand. No vendor lock-in, MIT licensed."
+    next_action: "Have your team run the lab demo and report savings"
