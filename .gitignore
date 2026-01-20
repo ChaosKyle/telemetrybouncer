@@ -1,0 +1,42 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+env/
+.venv/
+
+# Go binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+agents/go/telemetrybouncer
+
+# Config with secrets
+bouncer.yaml
+*.local.yaml
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Buffer data
+buffer/
+*.buffer
+
+# Node (if dashboard grows)
+node_modules/

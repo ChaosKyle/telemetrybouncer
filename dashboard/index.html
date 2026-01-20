@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Telemetry Bouncer</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="container">
+        <h1>TELEMETRY BOUNCER</h1>
+        <p class="tagline">Your telemetry gets bounced at the door. Only the good shit makes it through.</p>
+
+        <div class="controls">
+            <button id="startBtn" onclick="toggleBouncer()">[ START ]</button>
+            <span id="status" class="status">STOPPED</span>
+        </div>
+
+        <div class="stats">
+            <div class="stat-box">
+                <div class="stat-label">TOTAL</div>
+                <div class="stat-value" id="total">0</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-label">BOUNCED</div>
+                <div class="stat-value bounced" id="bounced">0</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-label">ALLOWED</div>
+                <div class="stat-value allowed" id="allowed">0</div>
+            </div>
+            <div class="stat-box highlight">
+                <div class="stat-label">SAVINGS</div>
+                <div class="stat-value savings" id="savings">0%</div>
+            </div>
+        </div>
+
+        <div class="log-section">
+            <h2>> LIVE FEED</h2>
+            <div class="log" id="log">
+                <div class="log-entry">[READY] Bouncer initialized. Waiting for telemetry...</div>
+            </div>
+        </div>
+
+        <div class="footer">
+            <p>You own the data. Not Datadog. Not New Relic. Not Grafana Cloud. Not us. YOU.</p>
+            <p class="built">Built fast. Built mean.</p>
+        </div>
+    </div>
+
+    <script>
+        let running = false;
+        let pollInterval = null;
+
+        function toggleBouncer() {
+            running = !running;
+            const btn = document.getElementById('startBtn');
+            const status = document.getElementById('status');
+
+            if (running) {
+                btn.textContent = '[ STOP ]';
+                btn.classList.add('active');
+                status.textContent = 'BOUNCING';
+                status.classList.add('running');
+                startPolling();
+                addLog('STARTED', 'Bouncer activated. Watching for noise...');
+            } else {
+                btn.textContent = '[ START ]';
+                btn.classList.remove('active');
+                status.textContent = 'STOPPED';
+                status.classList.remove('running');
+                stopPolling();
+                addLog('STOPPED', 'Bouncer deactivated.');
+            }
+        }
+
+        function startPolling() {
+            // Poll stats from Go agent
+            pollInterval = setInterval(fetchStats, 1000);
+        }
+
+        function stopPolling() {
+            if (pollInterval) {
+                clearInterval(pollInterval);
+                pollInterval = null;
+            }
+        }
+
+        async function fetchStats() {
+            try {
+                const resp = await fetch('http://localhost:8080/stats');
+                const data = await resp.json();
+
+                document.getElementById('total').textContent = data.stats.Total || 0;
+                document.getElementById('bounced').textContent = data.stats.Bounced || 0;
+                document.getElementById('allowed').textContent = data.stats.Allowed || 0;
+                document.getElementById('savings').textContent =
+                    (data.savings_percent || 0).toFixed(1) + '%';
+
+            } catch (e) {
+                // Agent not running, show demo mode
+                simulateStats();
+            }
+        }
+
+        // Demo mode when agent isn't running
+        let demoTotal = 0;
+        let demoBounced = 0;
+
+        function simulateStats() {
+            demoTotal += Math.floor(Math.random() * 10) + 1;
+            demoBounced += Math.floor(Math.random() * 8) + 1;
+
+            const allowed = demoTotal - demoBounced;
+            const savings = demoTotal > 0 ? (demoBounced / demoTotal * 100) : 0;
+
+            document.getElementById('total').textContent = demoTotal;
+            document.getElementById('bounced').textContent = demoBounced;
+            document.getElementById('allowed').textContent = allowed;
+            document.getElementById('savings').textContent = savings.toFixed(1) + '%';
+
+            // Random log entries
+            const entries = [
+                ['BOUNCE', 'healthcheck probe dropped'],
+                ['BOUNCE', 'DEBUG log filtered'],
+                ['ALLOW', 'ERROR: connection timeout'],
+                ['BOUNCE', 'kube-probe noise blocked'],
+                ['ALLOW', 'FATAL: out of memory'],
+                ['BOUNCE', 'GET /favicon.ico dropped'],
+            ];
+
+            const entry = entries[Math.floor(Math.random() * entries.length)];
+            addLog(entry[0], entry[1]);
+        }
+
+        function addLog(type, message) {
+            const log = document.getElementById('log');
+            const entry = document.createElement('div');
+            entry.className = 'log-entry ' + type.toLowerCase();
+
+            const time = new Date().toLocaleTimeString();
+            entry.textContent = `[${time}] [${type}] ${message}`;
+
+            log.appendChild(entry);
+            log.scrollTop = log.scrollHeight;
+
+            // Keep only last 50 entries
+            while (log.children.length > 50) {
+                log.removeChild(log.firstChild);
+            }
+        }
+    </script>
+</body>
+</html>

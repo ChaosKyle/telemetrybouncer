@@ -1,0 +1,68 @@
+# Telemetry Bouncer Configuration
+# Copy to bouncer.yaml and edit with your values
+
+llm:
+  # Optional LLM endpoint for smart bounce decisions
+  # Leave empty to use rule-based only
+  endpoint: "http://localhost:11434/api/generate"
+  model: "llama3"
+  api_key: ""  # If your LLM needs auth
+  timeout_ms: 5000
+
+rules:
+  # Aggressiveness 1-10 (10 = bounce almost everything)
+  aggressive: 8
+  # Local buffer size before forced flush (MB)
+  max_buffer_mb: 512
+  # Drop logs below this level (DEBUG=10, INFO=20, WARN=30, ERROR=40)
+  min_log_level: 20
+  # Regex patterns to always bounce (noise gate)
+  always_bounce:
+    - "health.?check"
+    - "GET /favicon"
+    - "OPTIONS /"
+    - "kube-probe"
+  # Regex patterns to always allow (VIP list)
+  always_allow:
+    - "ERROR"
+    - "FATAL"
+    - "panic"
+    - "exception"
+
+exporters:
+  - name: "otlp"
+    config:
+      endpoint: "http://localhost:4317"
+      insecure: true
+  - name: "stdout"
+    config:
+      pretty: true
+
+features:
+  # Sanitize PII/secrets before LLM sees anything
+  sanitize: true
+  # Enable local buffer for network failures
+  buffer_enabled: true
+  # Dashboard metrics endpoint
+  metrics_port: 9090
+
+devsecops:
+  # DevSecOps agent settings
+  strict: true
+  # Block commits with hardcoded secrets
+  block_on_secrets: true
+  # Block commits with tracking/analytics code
+  block_on_tracking: true
+  # Block commits violating project philosophy
+  block_on_philosophy_violations: true
+  # Files to exclude from analysis (docs, examples, tests, agent internals)
+  exclude_paths:
+    - "*.md"
+    - "docs/*"
+    - "*.example"
+    - "prompts/*.json"
+    - "*test*.py"
+    - "*test*.sh"
+    - "*_test.go"
+    - "sanitize.py"    # Contains test examples
+    - "devsecops.py"   # Contains detection patterns (self-reference)
