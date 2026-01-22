@@ -1,92 +1,151 @@
 # Bouncer Lab Configuration
-# Tuned for OTel Demo noise reduction
+# PRODUCTION-SAFE Smart Sampling
+#
+# Philosophy: Reduce volume while PRESERVING debugging value
+# Not blind dropping - intelligent filtering
 
 llm:
-  # LLM disabled for lab - pure rule-based bouncing
   endpoint: ""
   model: ""
   api_key: ""
 
-rules:
-  # Aggressiveness 1-10 (8 = aggressive noise reduction)
-  aggressive: 8
+# ============================================
+# SMART SAMPLING - The good stuff
+# ============================================
+smart_sampling:
+  # Base sample rate for normal traffic (10% = keep 1 in 10)
+  # This is NOT aggressive - errors, slow, first occurrence bypass this
+  base_sample_rate: 0.10
 
-  # Local buffer before flush
-  max_buffer_mb: 256
+  # NEVER go below 1% for any pattern
+  # Even the noisiest patterns get some representation
+  min_sample_rate: 0.01
 
-  # Drop DEBUG/TRACE logs
-  min_log_level: 20
+  # Can go up to 100% for important patterns
+  max_sample_rate: 1.0
 
-  # Patterns to ALWAYS bounce (noise gate)
-  always_bounce:
-    # Health checks - pure noise
-    - "health"
-    - "healthz"
-    - "ready"
-    - "readiness"
-    - "liveness"
+  # === ERROR PROTECTION ===
+  # Errors are SACRED - never drop them
+  error_sample_rate: 1.0  # 100% of errors kept
+  error_codes:
+    - 500
+    - 501
+    - 502
+    - 503
+    - 504
+    - 429  # Rate limited - you want to know
+
+  # === SLOW REQUEST PROTECTION ===
+  # Slow requests often indicate problems
+  slow_threshold_ms: 1000  # Requests > 1s always kept
+  slow_sample_rate: 1.0    # 100% kept
+
+  # === FIRST OCCURRENCE PROTECTION ===
+  # First time seeing a pattern? Keep it.
+  # New errors, new endpoints, new issues = kept
+  always_keep_first: true
+  first_occurrence_window_sec: 300  # 5 minute window
+
+  # === TRACE CONTEXT PRESERVATION ===
+  # If a parent span is important (error, slow, etc),
+  # keep ALL child spans in that trace
+  # This preserves debugging context
+  preserve_trace_context: true
+
+  # Boost sample rate for root spans (entry points)
+  root_span_boost: 2.0  # 2x normal rate for root spans
+
+  # === ADAPTIVE VOLUME REDUCTION ===
+  # High-volume patterns get reduced, but never eliminated
+  high_volume_threshold: 1000  # Patterns with >1000 hits
+  volume_reduction_factor: 0.5  # Reduce to 50% of base rate
+
+  # === SUMMARIZATION ===
+  # After many identical patterns, switch to summarization
+  summarize_after_count: 100  # After 100 identical
+  summary_sample_rate: 0.01   # Keep 1% as representative
+
+  # === TRUE GARBAGE - Only these get dropped ===
+  # Be conservative - only drop things with ZERO debugging value
+  always_drop_patterns:
+    - "^health"
+    - "^ready"
+    - "^live"
     - "kube-probe"
-    - "/health"
-    - "/ready"
-
-    # Static assets - nobody cares
-    - "favicon"
-    - "\\.ico$"
-    - "\\.css$"
-    - "\\.js$"
-    - "\\.png$"
-    - "\\.jpg$"
-    - "\\.svg$"
-    - "\\.woff"
-
-    # Preflight - CORS noise
-    - "OPTIONS /"
     - "OPTIONS"
-
-    # Kubernetes noise
-    - "kubernetes"
-    - "kube-system"
-    - "kubelet"
-
-    # gRPC health
+    - "favicon"
     - "grpc.health"
-    - "HealthCheck"
 
-    # Common debug noise
-    - "DEBUG"
-    - "TRACE"
-    - "cache.hit"
-    - "cache.miss"
-    - "redis.get"
-    - "redis.set"
-
-    # OTel Demo specific noise
-    - "hipstershop"
-    - "GetSupportedCurrencies"
-    - "GetProduct"
-    - "ListProducts"
-    - "GetCart"
-    - "Convert"
-
-  # Patterns to ALWAYS allow (VIP list)
-  always_allow:
-    - "ERROR"
-    - "FATAL"
-    - "WARN"
-    - "panic"
+  # === VIP PATTERNS - Always through ===
+  always_pass_patterns:
+    - "error"
     - "exception"
-    - "Exception"
+    - "panic"
+    - "fatal"
     - "crash"
     - "timeout"
     - "failed"
     - "failure"
+    - "refused"
+    - "unavailable"
     - "PlaceOrder"
     - "Checkout"
     - "Payment"
-    - "500"
-    - "502"
-    - "503"
-    - "504"
+    - "checkout"
+    - "payment"
+    - "order"
+
+# ============================================
+# SLO PROTECTION
+# ============================================
+slo:
+  enabled: true
+
+  # Define your SLOs - we'll preserve data needed to calculate them
+  definitions:
+    - name: "availability"
+      # Keep enough data to calculate: (success / total) > 99.9%
+      target: 0.999
+      # Sample rates to ensure statistical significance
+      success_sample_rate: 0.05  # 5% of successes
+      failure_sample_rate: 1.0   # 100% of failures
+
+    - name: "latency_p99"
+      # Keep data to calculate p99 latency < 500ms
+      target_ms: 500
+      # Keep more samples near the threshold
+      below_target_sample_rate: 0.05
+      above_target_sample_rate: 0.50  # 50% of slow requests
+
+  # Error budget tracking
+  error_budget:
+    enabled: true
+    window_hours: 24
+    # When error budget is being consumed, increase sampling
+    budget_consumed_boost: 2.0  # 2x sampling when burning budget
+
+# ============================================
+# LEGACY RULES (still work, but smart_sampling preferred)
+# ============================================
+rules:
+  aggressive: 5  # Reduced - smart sampling handles this now
+  max_buffer_mb: 256
+  min_log_level: 20
+
+  # These are now in smart_sampling, but kept for compatibility
+  always_bounce:
+    - "health"
+    - "ready"
+    - "kube-probe"
+    - "OPTIONS"
+    - "favicon"
+
+  always_allow:
+    - "ERROR"
+    - "FATAL"
+    - "exception"
+    - "panic"
+    - "timeout"
 
 exporters:
   - name: "otlp"
@@ -98,20 +157,4 @@ features:
   sanitize: true
   buffer_enabled: true
   metrics_port: 9090
-
-  # Sampling for repetitive spans
-  sampling:
-    enabled: true
-    # Keep 1% of repetitive patterns
-    repetitive_rate: 0.01
-    # Always keep first occurrence
-    first_occurrence: true
-    # Time window for dedup (seconds)
-    dedup_window: 60
-
-  # Span filtering
-  spans:
-    # Drop spans shorter than this (microseconds)
-    min_duration_us: 1000
-    # Always keep spans longer than this (milliseconds)
-    slow_threshold_ms: 1000
+  smart_mode: true  # Enable smart bouncer

@@ -100,7 +100,7 @@ cd lab
 ./stop.sh
 ```
 
-Watch your observability bill get shredded in real-time. Expected savings: **80-95%**.
+Smart filtering with guarantees: 100% errors kept, trace context preserved, never below 1% sampling. Expected reduction: **40-70%** while keeping full debugging value.
 
 See [lab/README.md](lab/README.md) for full lab documentation.
 

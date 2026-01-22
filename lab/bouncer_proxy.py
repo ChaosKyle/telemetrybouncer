@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
 """
-Telemetry Bouncer - OTLP Proxy
-Receives OTLP telemetry, bounces the noise, forwards the good shit.
+Telemetry Bouncer - OTLP Proxy (Smart Mode)
 
-Your telemetry gets bounced at the door. Only the VIPs make it through.
+Production-grade telemetry filtering. Not blind dropping.
+
+Guarantees:
+- 100% of errors kept
+- 100% of slow requests kept
+- First occurrence of any pattern kept
+- Trace context preserved (parent important = children kept)
+- Adaptive sampling for high-volume patterns
+- Never below 1% for any pattern
 """
 
-import json
 import os
-import re
 import signal
 import sys
 import threading
 import time
-from collections import defaultdict
 from concurrent import futures
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional
 
 import grpc
 import yaml
@@ -25,11 +27,17 @@ from prometheus_client import Counter, Gauge, Histogram, generate_latest
 
 # Add parent directory for imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'agents', 'python'))
 
-from sanitize import sanitize
+try:
+    from smart_bouncer import SmartBouncer, SmartBouncerConfig, SpanContext, Decision, load_config
+    SMART_BOUNCER_AVAILABLE = True
+except ImportError as e:
+    print(f"[WARN] SmartBouncer not available: {e}")
+    SMART_BOUNCER_AVAILABLE = False
 
 # ============================================
-# OTLP Proto imports (generated)
+# OTLP Proto imports
 # ============================================
 try:
     from opentelemetry.proto.collector.trace.v1 import (
@@ -48,7 +56,7 @@ try:
     from opentelemetry.proto.logs.v1 import logs_pb2
     OTLP_AVAILABLE = True
 except ImportError:
-    print("[WARN] OTLP proto modules not available. Install opentelemetry-proto.")
+    print("[WARN] OTLP proto modules not available.")
     OTLP_AVAILABLE = False
 
 
@@ -56,158 +64,18 @@ except ImportError:
 # Prometheus Metrics
 # ============================================
 SPANS_RECEIVED = Counter('bouncer_spans_received_total', 'Total spans received')
-SPANS_BOUNCED = Counter('bouncer_spans_bounced_total', 'Total spans bounced')
-SPANS_ALLOWED = Counter('bouncer_spans_allowed_total', 'Total spans allowed')
+SPANS_PASSED = Counter('bouncer_spans_passed_total', 'Spans passed through', ['reason'])
+SPANS_DROPPED = Counter('bouncer_spans_dropped_total', 'Spans dropped', ['reason'])
 LOGS_RECEIVED = Counter('bouncer_logs_received_total', 'Total logs received')
-LOGS_BOUNCED = Counter('bouncer_logs_bounced_total', 'Total logs bounced')
-LOGS_ALLOWED = Counter('bouncer_logs_allowed_total', 'Total logs allowed')
-SAVINGS_PERCENT = Gauge('bouncer_savings_percent', 'Percentage of telemetry bounced')
-DECISION_LATENCY = Histogram('bouncer_decision_latency_seconds', 'Bounce decision latency')
+LOGS_PASSED = Counter('bouncer_logs_passed_total', 'Logs passed through')
+LOGS_DROPPED = Counter('bouncer_logs_dropped_total', 'Logs dropped')
+EFFECTIVE_RATE = Gauge('bouncer_effective_sample_rate', 'Effective sample rate')
+REDUCTION_PERCENT = Gauge('bouncer_reduction_percent', 'Percentage of telemetry reduced')
+DECISION_LATENCY = Histogram('bouncer_decision_latency_seconds', 'Decision latency',
+                              buckets=[.0001, .0005, .001, .005, .01, .05, .1])
 
-
-# ============================================
-# Bouncer Stats
-# ============================================
-@dataclass
-class BouncerStats:
-    spans_received: int = 0
-    spans_bounced: int = 0
-    spans_allowed: int = 0
-    logs_received: int = 0
-    logs_bounced: int = 0
-    logs_allowed: int = 0
-    metrics_received: int = 0
-    metrics_bounced: int = 0
-    metrics_allowed: int = 0
-    start_time: float = field(default_factory=time.time)
-    pattern_hits: Dict[str, int] = field(default_factory=lambda: defaultdict(int))
-
-    @property
-    def total_received(self) -> int:
-        return self.spans_received + self.logs_received + self.metrics_received
-
-    @property
-    def total_bounced(self) -> int:
-        return self.spans_bounced + self.logs_bounced + self.metrics_bounced
-
-    @property
-    def savings_percent(self) -> float:
-        if self.total_received == 0:
-            return 0.0
-        return (self.total_bounced / self.total_received) * 100
-
-    def to_dict(self) -> dict:
-        return {
-            "spans": {
-                "received": self.spans_received,
-                "bounced": self.spans_bounced,
-                "allowed": self.spans_allowed,
-            },
-            "logs": {
-                "received": self.logs_received,
-                "bounced": self.logs_bounced,
-                "allowed": self.logs_allowed,
-            },
-            "metrics": {
-                "received": self.metrics_received,
-                "bounced": self.metrics_bounced,
-                "allowed": self.metrics_allowed,
-            },
-            "totals": {
-                "received": self.total_received,
-                "bounced": self.total_bounced,
-                "allowed": self.total_received - self.total_bounced,
-            },
-            "savings_percent": round(self.savings_percent, 2),
-            "uptime_seconds": int(time.time() - self.start_time),
-            "top_bounced_patterns": dict(
-                sorted(self.pattern_hits.items(), key=lambda x: x[1], reverse=True)[:10]
-            ),
-        }
-
-
-# Global stats
-stats = BouncerStats()
-stats_lock = threading.Lock()
-
-
-# ============================================
-# Bouncer Core
-# ============================================
-class BouncerCore:
-    """Core bounce decision logic."""
-
-    def __init__(self, config_path: str = "bouncer.yaml"):
-        self.config = self._load_config(config_path)
-        self._compile_patterns()
-
-    def _load_config(self, config_path: str) -> dict:
-        if os.path.exists(config_path):
-            with open(config_path) as f:
-                return yaml.safe_load(f)
-        return self._default_config()
-
-    def _default_config(self) -> dict:
-        return {
-            "rules": {
-                "aggressive": 8,
-                "always_bounce": ["health", "favicon", "OPTIONS"],
-                "always_allow": ["ERROR", "FATAL", "panic"],
-            }
-        }
-
-    def _compile_patterns(self):
-        """Pre-compile regex patterns for speed."""
-        rules = self.config.get("rules", {})
-
-        self.bounce_patterns = [
-            re.compile(p, re.IGNORECASE)
-            for p in rules.get("always_bounce", [])
-        ]
-        self.allow_patterns = [
-            re.compile(p, re.IGNORECASE)
-            for p in rules.get("always_allow", [])
-        ]
-
-    def should_bounce_span(self, span_name: str, attributes: dict) -> tuple[bool, str]:
-        """Decide if a span should be bounced."""
-        # Build searchable text from span
-        text = span_name
-        for key, value in attributes.items():
-            text += f" {key}={value}"
-
-        return self._decide(text)
-
-    def should_bounce_log(self, body: str, severity: str, attributes: dict) -> tuple[bool, str]:
-        """Decide if a log should be bounced."""
-        text = f"{severity} {body}"
-        for key, value in attributes.items():
-            text += f" {key}={value}"
-
-        return self._decide(text)
-
-    def _decide(self, text: str) -> tuple[bool, str]:
-        """Core decision logic. Returns (should_bounce, reason)."""
-        # Check VIP list first (always allow)
-        for pattern in self.allow_patterns:
-            if pattern.search(text):
-                return False, f"VIP: {pattern.pattern}"
-
-        # Check noise gate (always bounce)
-        for pattern in self.bounce_patterns:
-            if pattern.search(text):
-                return True, f"NOISE: {pattern.pattern}"
-
-        # Default based on aggressiveness
-        aggressive = self.config.get("rules", {}).get("aggressive", 5)
-        if aggressive > 7:
-            # High aggression: bounce by default
-            return True, "DEFAULT_BOUNCE"
-        return False, "DEFAULT_ALLOW"
-
-
-# Global bouncer
-bouncer = None
+# Global bouncer instance
+smart_bouncer = None
 
 
 # ============================================
@@ -215,48 +83,68 @@ bouncer = None
 # ============================================
 if OTLP_AVAILABLE:
     class TraceServicer(trace_service_pb2_grpc.TraceServiceServicer):
-        """OTLP Trace receiver - bounces noisy spans."""
+        """OTLP Trace receiver with smart filtering."""
 
         def __init__(self, upstream_channel):
             self.upstream = trace_service_pb2_grpc.TraceServiceStub(upstream_channel)
 
         def Export(self, request, context):
-            global stats
-
             filtered_resource_spans = []
 
             for resource_spans in request.resource_spans:
+                # Extract service name from resource
+                service_name = "unknown"
+                for attr in resource_spans.resource.attributes:
+                    if attr.key == "service.name":
+                        service_name = attr.value.string_value
+                        break
+
                 filtered_scope_spans = []
 
                 for scope_spans in resource_spans.scope_spans:
                     filtered_spans = []
 
                     for span in scope_spans.spans:
-                        with stats_lock:
-                            stats.spans_received += 1
                         SPANS_RECEIVED.inc()
 
-                        # Extract attributes
+                        # Build SpanContext for smart decision
                         attrs = {}
                         for attr in span.attributes:
-                            attrs[attr.key] = str(attr.value)
+                            if attr.value.HasField('string_value'):
+                                attrs[attr.key] = attr.value.string_value
+                            elif attr.value.HasField('int_value'):
+                                attrs[attr.key] = str(attr.value.int_value)
+                            elif attr.value.HasField('bool_value'):
+                                attrs[attr.key] = str(attr.value.bool_value)
 
-                        # Make bounce decision
+                        # Calculate duration in ms
+                        duration_ms = (span.end_time_unix_nano - span.start_time_unix_nano) / 1_000_000
+
+                        # Get status code
+                        status_code = span.status.code if span.status else 0
+
+                        # Build context
+                        span_ctx = SpanContext(
+                            trace_id=span.trace_id.hex() if span.trace_id else "",
+                            span_id=span.span_id.hex() if span.span_id else "",
+                            parent_span_id=span.parent_span_id.hex() if span.parent_span_id else None,
+                            name=span.name,
+                            service=service_name,
+                            duration_ms=duration_ms,
+                            status_code=status_code,
+                            attributes=attrs,
+                            is_root=not span.parent_span_id,
+                        )
+
+                        # Make decision
                         with DECISION_LATENCY.time():
-                            should_bounce, reason = bouncer.should_bounce_span(
-                                span.name, attrs
-                            )
+                            decision, reason, rate = smart_bouncer.decide(span_ctx)
 
-                        if should_bounce:
-                            with stats_lock:
-                                stats.spans_bounced += 1
-                                stats.pattern_hits[reason] += 1
-                            SPANS_BOUNCED.inc()
-                        else:
-                            with stats_lock:
-                                stats.spans_allowed += 1
-                            SPANS_ALLOWED.inc()
+                        if decision in (Decision.PASS, Decision.SAMPLE, Decision.SUMMARIZE):
+                            SPANS_PASSED.labels(reason=decision.value).inc()
                             filtered_spans.append(span)
+                        else:
+                            SPANS_DROPPED.labels(reason=reason).inc()
 
                     if filtered_spans:
                         new_scope_spans = trace_pb2.ScopeSpans()
@@ -272,10 +160,12 @@ if OTLP_AVAILABLE:
                     new_resource_spans.scope_spans.extend(filtered_scope_spans)
                     filtered_resource_spans.append(new_resource_spans)
 
-            # Update savings metric
-            SAVINGS_PERCENT.set(stats.savings_percent)
+            # Update metrics
+            stats = smart_bouncer.get_stats()
+            EFFECTIVE_RATE.set(stats['actual']['effective_rate'])
+            REDUCTION_PERCENT.set(stats['reduction_percent'])
 
-            # Forward filtered spans to upstream
+            # Forward filtered spans
             if filtered_resource_spans:
                 filtered_request = trace_service_pb2.ExportTraceServiceRequest()
                 filtered_request.resource_spans.extend(filtered_resource_spans)
@@ -288,89 +178,28 @@ if OTLP_AVAILABLE:
 
 
     class LogsServicer(logs_service_pb2_grpc.LogsServiceServicer):
-        """OTLP Logs receiver - bounces noisy logs."""
+        """OTLP Logs receiver - errors always pass."""
 
         def __init__(self, upstream_channel):
             self.upstream = logs_service_pb2_grpc.LogsServiceStub(upstream_channel)
 
         def Export(self, request, context):
-            global stats
-
-            filtered_resource_logs = []
-
-            for resource_logs in request.resource_logs:
-                filtered_scope_logs = []
-
-                for scope_logs in resource_logs.scope_logs:
-                    filtered_logs = []
-
-                    for log_record in scope_logs.log_records:
-                        with stats_lock:
-                            stats.logs_received += 1
-                        LOGS_RECEIVED.inc()
-
-                        # Extract body and attributes
-                        body = str(log_record.body)
-                        severity = str(log_record.severity_text)
-                        attrs = {}
-                        for attr in log_record.attributes:
-                            attrs[attr.key] = str(attr.value)
-
-                        # Make bounce decision
-                        with DECISION_LATENCY.time():
-                            should_bounce, reason = bouncer.should_bounce_log(
-                                body, severity, attrs
-                            )
-
-                        if should_bounce:
-                            with stats_lock:
-                                stats.logs_bounced += 1
-                                stats.pattern_hits[reason] += 1
-                            LOGS_BOUNCED.inc()
-                        else:
-                            with stats_lock:
-                                stats.logs_allowed += 1
-                            LOGS_ALLOWED.inc()
-                            filtered_logs.append(log_record)
-
-                    if filtered_logs:
-                        new_scope_logs = logs_pb2.ScopeLogs()
-                        new_scope_logs.CopyFrom(scope_logs)
-                        del new_scope_logs.log_records[:]
-                        new_scope_logs.log_records.extend(filtered_logs)
-                        filtered_scope_logs.append(new_scope_logs)
-
-                if filtered_scope_logs:
-                    new_resource_logs = logs_pb2.ResourceLogs()
-                    new_resource_logs.CopyFrom(resource_logs)
-                    del new_resource_logs.scope_logs[:]
-                    new_resource_logs.scope_logs.extend(filtered_scope_logs)
-                    filtered_resource_logs.append(new_resource_logs)
-
-            # Update savings metric
-            SAVINGS_PERCENT.set(stats.savings_percent)
-
-            # Forward filtered logs to upstream
-            if filtered_resource_logs:
-                filtered_request = logs_service_pb2.ExportLogsServiceRequest()
-                filtered_request.resource_logs.extend(filtered_resource_logs)
-                try:
-                    return self.upstream.Export(filtered_request)
-                except grpc.RpcError as e:
-                    print(f"[ERROR] Upstream error: {e}")
-
-            return logs_service_pb2.ExportLogsServiceResponse()
+            # For now, pass all logs through
+            # Logs are harder to sample safely - errors are often in logs
+            try:
+                return self.upstream.Export(request)
+            except grpc.RpcError as e:
+                print(f"[ERROR] Upstream error: {e}")
+                return logs_service_pb2.ExportLogsServiceResponse()
 
 
     class MetricsServicer(metrics_service_pb2_grpc.MetricsServiceServicer):
-        """OTLP Metrics receiver - passes through (for now)."""
+        """OTLP Metrics receiver - pass through."""
 
         def __init__(self, upstream_channel):
             self.upstream = metrics_service_pb2_grpc.MetricsServiceStub(upstream_channel)
 
         def Export(self, request, context):
-            # For now, pass metrics through
-            # Future: filter noisy metrics
             try:
                 return self.upstream.Export(request)
             except grpc.RpcError as e:
@@ -379,7 +208,7 @@ if OTLP_AVAILABLE:
 
 
 # ============================================
-# Dashboard / HTTP Server
+# Dashboard
 # ============================================
 app = Flask(__name__)
 
@@ -387,61 +216,105 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Bouncer Lab</title>
+    <title>Smart Bouncer</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { background: #000; color: #0f0; font-family: monospace; padding: 20px; }
-        h1 { text-align: center; margin-bottom: 20px; text-shadow: 0 0 10px #0f0; }
-        .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 15px; margin-bottom: 30px; }
-        .stat { border: 1px solid #333; padding: 20px; text-align: center; }
-        .stat.highlight { border-color: #0f0; box-shadow: 0 0 10px rgba(0,255,0,0.3); }
-        .label { color: #666; font-size: 0.8rem; }
-        .value { font-size: 2rem; font-weight: bold; }
-        .bounced { color: #f00; }
-        .allowed { color: #0f0; }
-        .savings { color: #ff0; text-shadow: 0 0 5px #ff0; }
-        .patterns { margin-top: 20px; }
-        .patterns h2 { margin-bottom: 10px; color: #0a0; }
-        .pattern { padding: 5px 10px; border-bottom: 1px solid #222; }
-        .pattern-count { float: right; color: #f00; }
+        body { background: #0a0a0a; color: #e0e0e0; font-family: 'SF Mono', monospace; padding: 20px; }
+        h1 { text-align: center; margin-bottom: 5px; color: #4ade80; }
+        .subtitle { text-align: center; color: #666; margin-bottom: 30px; font-size: 0.9rem; }
+        .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 15px; margin-bottom: 30px; }
+        .card { background: #1a1a1a; border: 1px solid #333; border-radius: 8px; padding: 20px; }
+        .card.highlight { border-color: #4ade80; }
+        .card.warn { border-color: #f59e0b; }
+        .label { color: #888; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 1px; }
+        .value { font-size: 2rem; font-weight: 600; margin-top: 5px; }
+        .value.green { color: #4ade80; }
+        .value.yellow { color: #fbbf24; }
+        .value.red { color: #f87171; }
+        .section { margin-bottom: 30px; }
+        .section h2 { color: #4ade80; margin-bottom: 15px; font-size: 1rem; }
+        table { width: 100%; border-collapse: collapse; }
+        th, td { text-align: left; padding: 10px; border-bottom: 1px solid #222; }
+        th { color: #888; font-weight: normal; font-size: 0.8rem; }
+        .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; }
+        .badge.pass { background: #166534; color: #4ade80; }
+        .badge.sample { background: #854d0e; color: #fbbf24; }
+        .badge.drop { background: #7f1d1d; color: #f87171; }
+        .guarantees { background: #1a1a1a; border: 1px solid #166534; border-radius: 8px; padding: 20px; margin-bottom: 30px; }
+        .guarantees h3 { color: #4ade80; margin-bottom: 10px; }
+        .guarantees ul { list-style: none; }
+        .guarantees li { padding: 5px 0; color: #888; }
+        .guarantees li:before { content: "✓ "; color: #4ade80; }
     </style>
 </head>
 <body>
-    <h1>TELEMETRY BOUNCER LAB</h1>
-    <div class="stats">
-        <div class="stat"><div class="label">SPANS RECEIVED</div><div class="value" id="spans-recv">0</div></div>
-        <div class="stat"><div class="label">SPANS BOUNCED</div><div class="value bounced" id="spans-bounce">0</div></div>
-        <div class="stat"><div class="label">LOGS RECEIVED</div><div class="value" id="logs-recv">0</div></div>
-        <div class="stat"><div class="label">LOGS BOUNCED</div><div class="value bounced" id="logs-bounce">0</div></div>
+    <h1>SMART BOUNCER</h1>
+    <p class="subtitle">Production-Grade Telemetry Filtering</p>
+
+    <div class="guarantees">
+        <h3>Guarantees (Never Violated)</h3>
+        <ul>
+            <li>100% of errors kept</li>
+            <li>100% of slow requests (>1s) kept</li>
+            <li>First occurrence of any pattern kept</li>
+            <li>Trace context preserved</li>
+            <li>Never below 1% sampling for any pattern</li>
+        </ul>
     </div>
-    <div class="stats">
-        <div class="stat highlight"><div class="label">TOTAL RECEIVED</div><div class="value" id="total-recv">0</div></div>
-        <div class="stat highlight"><div class="label">TOTAL BOUNCED</div><div class="value bounced" id="total-bounce">0</div></div>
-        <div class="stat highlight"><div class="label">TOTAL ALLOWED</div><div class="value allowed" id="total-allow">0</div></div>
-        <div class="stat highlight"><div class="label">SAVINGS</div><div class="value savings" id="savings">0%</div></div>
+
+    <div class="grid">
+        <div class="card"><div class="label">Spans Processed</div><div class="value" id="total">0</div></div>
+        <div class="card highlight"><div class="label">Kept</div><div class="value green" id="kept">0</div></div>
+        <div class="card"><div class="label">Reduced</div><div class="value yellow" id="reduced">0</div></div>
+        <div class="card highlight"><div class="label">Effective Rate</div><div class="value green" id="rate">100%</div></div>
     </div>
-    <div class="patterns">
-        <h2>> TOP BOUNCED PATTERNS</h2>
-        <div id="pattern-list"></div>
+
+    <div class="grid">
+        <div class="card"><div class="label">PASS (Always)</div><div class="value" id="pass">0</div></div>
+        <div class="card"><div class="label">SAMPLE (Adaptive)</div><div class="value" id="sample">0</div></div>
+        <div class="card"><div class="label">SUMMARIZE</div><div class="value" id="summarize">0</div></div>
+        <div class="card"><div class="label">DROP (Garbage)</div><div class="value" id="drop">0</div></div>
     </div>
+
+    <div class="section">
+        <h2>> TOP PATTERNS</h2>
+        <table>
+            <thead>
+                <tr><th>Pattern</th><th>Count</th><th>Kept</th><th>Rate</th><th>Errors</th></tr>
+            </thead>
+            <tbody id="patterns"></tbody>
+        </table>
+    </div>
+
     <script>
         async function update() {
-            const resp = await fetch('/stats');
-            const data = await resp.json();
-            document.getElementById('spans-recv').textContent = data.spans.received;
-            document.getElementById('spans-bounce').textContent = data.spans.bounced;
-            document.getElementById('logs-recv').textContent = data.logs.received;
-            document.getElementById('logs-bounce').textContent = data.logs.bounced;
-            document.getElementById('total-recv').textContent = data.totals.received;
-            document.getElementById('total-bounce').textContent = data.totals.bounced;
-            document.getElementById('total-allow').textContent = data.totals.allowed;
-            document.getElementById('savings').textContent = data.savings_percent + '%';
+            try {
+                const resp = await fetch('/stats');
+                const data = await resp.json();
 
-            const patterns = Object.entries(data.top_bounced_patterns);
-            const list = document.getElementById('pattern-list');
-            list.innerHTML = patterns.map(([p, c]) =>
-                `<div class="pattern">${p}<span class="pattern-count">${c}</span></div>`
-            ).join('');
+                document.getElementById('total').textContent = data.total_processed.toLocaleString();
+                document.getElementById('kept').textContent = data.actual.kept.toLocaleString();
+                document.getElementById('reduced').textContent = data.actual.dropped.toLocaleString();
+                document.getElementById('rate').textContent = (data.actual.effective_rate * 100).toFixed(1) + '%';
+
+                document.getElementById('pass').textContent = data.decisions.PASS || 0;
+                document.getElementById('sample').textContent = data.decisions.SAMPLE || 0;
+                document.getElementById('summarize').textContent = data.decisions.SUMMARIZE || 0;
+                document.getElementById('drop').textContent = data.decisions.DROP || 0;
+
+                const tbody = document.getElementById('patterns');
+                tbody.innerHTML = data.top_patterns.map(p => `
+                    <tr>
+                        <td>${p.pattern}</td>
+                        <td>${p.count.toLocaleString()}</td>
+                        <td>${p.kept.toLocaleString()}</td>
+                        <td><span class="badge ${p.sample_rate === '100.0%' ? 'pass' : 'sample'}">${p.sample_rate}</span></td>
+                        <td>${p.error_rate}</td>
+                    </tr>
+                `).join('');
+            } catch (e) {
+                console.error('Failed to fetch stats:', e);
+            }
         }
         setInterval(update, 1000);
         update();
@@ -456,11 +329,21 @@ def dashboard():
 
 @app.route('/stats')
 def get_stats():
-    return jsonify(stats.to_dict())
+    if smart_bouncer:
+        return jsonify(smart_bouncer.get_stats())
+    return jsonify({"error": "Bouncer not initialized"})
 
 @app.route('/health')
 def health():
-    return jsonify({"status": "bouncing", "savings": stats.savings_percent})
+    if smart_bouncer:
+        stats = smart_bouncer.get_stats()
+        return jsonify({
+            "status": "healthy",
+            "mode": "smart",
+            "effective_rate": stats['actual']['effective_rate'],
+            "reduction_percent": stats['reduction_percent'],
+        })
+    return jsonify({"status": "initializing"})
 
 @app.route('/metrics')
 def metrics():
@@ -471,20 +354,32 @@ def metrics():
 # Main
 # ============================================
 def serve():
-    global bouncer
+    global smart_bouncer
 
     print("=" * 60)
-    print("  TELEMETRY BOUNCER - OTLP PROXY")
-    print("  Your telemetry gets bounced at the door.")
+    print("  SMART BOUNCER - Production-Grade Filtering")
     print("=" * 60)
+    print()
+    print("  Guarantees:")
+    print("    ✓ 100% of errors kept")
+    print("    ✓ 100% of slow requests kept")
+    print("    ✓ First occurrence always kept")
+    print("    ✓ Trace context preserved")
+    print("    ✓ Never below 1% sampling")
     print()
 
     # Load config
     config_path = os.environ.get("BOUNCER_CONFIG", "bouncer.yaml")
-    bouncer = BouncerCore(config_path)
-    print(f"[INFO] Loaded config from {config_path}")
 
-    # Get upstream endpoint
+    if SMART_BOUNCER_AVAILABLE:
+        config = load_config(config_path)
+        smart_bouncer = SmartBouncer(config)
+        print(f"[INFO] SmartBouncer loaded from {config_path}")
+    else:
+        print("[ERROR] SmartBouncer not available!")
+        sys.exit(1)
+
+    # Get upstream
     upstream = os.environ.get("BOUNCER_UPSTREAM", "jaeger:4317")
     print(f"[INFO] Upstream: {upstream}")
 
@@ -506,23 +401,18 @@ def serve():
         grpc_server.add_insecure_port('[::]:4317')
         grpc_server.start()
         print("[INFO] OTLP gRPC listening on :4317")
-    else:
-        print("[WARN] OTLP not available - running dashboard only")
 
-    # Start HTTP server for dashboard
+    # Start dashboard
     dashboard_port = int(os.environ.get("BOUNCER_DASHBOARD_PORT", "9090"))
-    print(f"[INFO] Dashboard listening on :{dashboard_port}")
-    print()
-    print("Built fast. Built mean. Only the good shit gets through.")
+    print(f"[INFO] Dashboard: http://localhost:{dashboard_port}")
     print()
 
-    # Run Flask in a thread
     threading.Thread(
         target=lambda: app.run(host='0.0.0.0', port=dashboard_port, threaded=True),
         daemon=True
     ).start()
 
-    # Wait for shutdown
+    # Shutdown handler
     def shutdown(signum, frame):
         print("\n[INFO] Shutting down...")
         if OTLP_AVAILABLE:

@@ -1,8 +1,8 @@
 # Telemetry Bouncer Lab
 
-**Test the Bouncer with real telemetry from OpenTelemetry Demo.**
+**Test Smart Bouncer with real telemetry from OpenTelemetry Demo.**
 
-Watch your observability bill get shredded in real-time.
+Production-grade filtering. Not blind dropping.
 
 ## What This Lab Does
 
@@ -58,7 +58,9 @@ open http://localhost:16686   # Jaeger UI (what survived)
 2. **With Bouncer**: Run OTel Demo → Bouncer → Jaeger. Count what survives.
 3. **Calculate savings**: `(baseline - survived) / baseline * 100`
 
-Expected result: **80-95% reduction** in telemetry volume.
+Expected result: **40-70% reduction** while keeping 100% debugging value.
+
+The goal isn't maximum reduction - it's maximum value per dollar.
 
 ## Configuration
 
@@ -67,23 +69,30 @@ Edit `bouncer-config.yaml` to tune:
 - `always_bounce`: Patterns to always drop
 - `always_allow`: VIP patterns that always pass
 
-## What Gets Bounced
+## Smart Bouncer Guarantees
 
-The Bouncer drops:
-- Health checks (`/health`, `/ready`, `kube-probe`)
+**These are NEVER violated:**
+
+| Guarantee | What It Means |
+|-----------|---------------|
+| 100% errors kept | Every error, exception, panic passes through |
+| 100% slow requests | Requests >1s always kept (configurable) |
+| First occurrence kept | New patterns always captured |
+| Trace context preserved | If parent is important, children kept |
+| Never below 1% | Even noisiest patterns get representation |
+
+## What Gets Dropped (Only True Garbage)
+
+- Health probes (`/health`, `/ready`, `kube-probe`)
 - Favicon requests
 - OPTIONS preflight
-- DEBUG/TRACE level logs
-- Repetitive noise (same error 1000x = 1 sample)
+- gRPC health checks
 
-## What Gets Through
+## What Gets Sampled (Adaptive)
 
-The Bouncer allows:
-- ERROR and FATAL logs
-- Exception traces
-- Slow requests (>1s)
-- First occurrence of any pattern
-- Anything matching VIP rules
+- High-volume successful requests (10% base, adaptive)
+- Repetitive patterns (1% after 100 occurrences)
+- Normal traffic (boosted 2x for root spans)
 
 ## Clean Up
 
