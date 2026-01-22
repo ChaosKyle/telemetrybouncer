@@ -79,6 +79,14 @@ class SmartBouncerConfig:
     min_sample_rate: float = 0.01          # Never below 1%
     max_sample_rate: float = 1.0           # Can go to 100%
 
+    # LLM-assisted decisions (optional, async, never blocks)
+    llm_enabled: bool = False
+    llm_endpoint: str = ""
+    llm_model: str = "llama3"
+    llm_api_key: str = ""
+    llm_timeout_ms: int = 5000
+    llm_cache_ttl_seconds: int = 3600
+
     # First occurrence protection
     first_occurrence_window_sec: int = 300  # 5 min window for "first"
     always_keep_first: bool = True
@@ -143,6 +151,23 @@ class SmartBouncer:
         # Trace context tracking (for preserving related spans)
         self.important_traces: Dict[str, float] = {}  # trace_id -> timestamp
         self.trace_lock = threading.Lock()
+
+        # LLM layer (optional, async, never blocks hot path)
+        self.llm_layer = None
+        if self.config.llm_enabled and self.config.llm_endpoint:
+            try:
+                from llm_layer import LLMDecisionLayer, LLMConfig
+                llm_config = LLMConfig(
+                    endpoint=self.config.llm_endpoint,
+                    model=self.config.llm_model,
+                    api_key=self.config.llm_api_key,
+                    timeout_ms=self.config.llm_timeout_ms,
+                    cache_ttl_seconds=self.config.llm_cache_ttl_seconds,
+                )
+                self.llm_layer = LLMDecisionLayer(llm_config)
+                print(f"[INFO] LLM layer enabled: {self.config.llm_endpoint}")
+            except ImportError as e:
+                print(f"[WARN] LLM layer not available: {e}")
 
         # Stats
         self.decisions = defaultdict(int)
@@ -367,7 +392,36 @@ class SmartBouncer:
                     self._update_stats(pattern_key, ctx, kept=False)
                     return Decision.DROP, f"summarized_skip_{stats.count}", rate
 
-        # === TIER 7: Adaptive sampling ===
+        # === TIER 7: LLM-assisted sampling (if enabled, non-blocking) ===
+        if self.llm_layer:
+            from llm_layer import LLMDecision
+            llm_decision, llm_rate, llm_source = self.llm_layer.decide(
+                pattern_key,
+                {"pattern": pattern_key, "example": f"{ctx.service}:{ctx.name}"}
+            )
+
+            # Map LLM decision to our decision
+            if llm_decision == LLMDecision.ALLOW:
+                self.decisions[Decision.PASS] += 1
+                self._update_stats(pattern_key, ctx, kept=True)
+                return Decision.PASS, f"llm:{llm_source}", 1.0
+            elif llm_decision == LLMDecision.DROP:
+                self.decisions[Decision.DROP] += 1
+                self._update_stats(pattern_key, ctx, kept=False)
+                return Decision.DROP, f"llm:{llm_source}", 0.0
+            else:
+                # SAMPLE or SUMMARIZE - use LLM-informed rate
+                rate = llm_rate
+                if self._should_sample(rate, ctx):
+                    self.decisions[Decision.SAMPLE] += 1
+                    self._update_stats(pattern_key, ctx, kept=True)
+                    return Decision.SAMPLE, f"llm:{llm_source}@{rate:.2%}", rate
+                else:
+                    self.decisions[Decision.SAMPLE] += 1
+                    self._update_stats(pattern_key, ctx, kept=False)
+                    return Decision.DROP, f"llm_skip:{llm_source}@{rate:.2%}", rate
+
+        # === TIER 8: Adaptive sampling (fallback, no LLM) ===
         rate = self._calculate_sample_rate(pattern_key, ctx)
         if self._should_sample(rate, ctx):
             self.decisions[Decision.SAMPLE] += 1
@@ -393,7 +447,7 @@ class SmartBouncer:
                 kept += stats.sample_kept
                 dropped += stats.sample_dropped
 
-        return {
+        stats = {
             "uptime_seconds": int(time.time() - self.start_time),
             "total_processed": total,
             "decisions": {
@@ -412,6 +466,12 @@ class SmartBouncer:
             "important_traces": len(self.important_traces),
             "top_patterns": self._get_top_patterns(10),
         }
+
+        # Add LLM stats if enabled
+        if self.llm_layer:
+            stats["llm"] = self.llm_layer.stats()
+
+        return stats
 
     def _get_top_patterns(self, n: int) -> List[Dict]:
         """Get top N patterns by volume."""
@@ -465,6 +525,16 @@ def load_config(config_path: str = "bouncer.yaml") -> SmartBouncerConfig:
             config.always_drop_patterns = smart["always_drop_patterns"]
         if "always_pass_patterns" in smart:
             config.always_pass_patterns = smart["always_pass_patterns"]
+
+        # LLM config
+        llm = data.get("llm", {})
+        if llm.get("endpoint"):
+            config.llm_enabled = True
+            config.llm_endpoint = llm.get("endpoint", "")
+            config.llm_model = llm.get("model", "llama3")
+            config.llm_api_key = llm.get("api_key", "")
+            config.llm_timeout_ms = llm.get("timeout_ms", 5000)
+            config.llm_cache_ttl_seconds = llm.get("cache_ttl_seconds", 3600)
 
     except Exception as e:
         print(f"[WARN] Could not load config: {e}. Using defaults.")
