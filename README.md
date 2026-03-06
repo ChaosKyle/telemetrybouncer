@@ -1,117 +1,177 @@
 # Telemetry Bouncer
 
-**Your telemetry gets bounced at the door. Only the good shit makes it through.**
+**Your telemetry gets bounced at the door. Only the good stuff makes it through.**
 
 ---
 
 ## The Problem
 
-You're hemorrhaging money. Every log line, every trace, every metric — it all costs. Datadog, New Relic, Grafana Cloud... they're draining your wallet while you ship 99% noise. Debug logs in prod? That's wallet rape. Verbose traces nobody reads? Pure bullshit burning cash.
-
-Your observability bill is out of control because you're paying to store garbage.
+You're hemorrhaging money on observability. Every span, every trace costs you. Most of it is noise: health checks, debug logs, repetitive patterns nobody reads.
 
 ## How It Works
 
-Telemetry Bouncer is the edge guard for your telemetry pipeline. It sits between your apps and your observability backend, and it **bounces the worthless shit** before it ever hits the wire.
+Telemetry Bouncer is an **OTLP/gRPC filtering proxy**. It sits between your apps (or OTel Collector) and your observability backend, and drops the noise before it hits storage.
 
 ```
-[Your App] → [Bouncer Agent] → [Only VIP Data] → [Your Backend]
-                   ↓
-            [Noise = DROPPED]
+[Your App] --> [OTel Collector] --> [Bouncer] --> [Only VIP Data] --> [Jaeger/etc]
+                                        |
+                                   [Noise = DROPPED]
 ```
 
-**Three modes:**
-1. **Rule-based** – Fast, dumb, regex-powered gate. Blocks the obvious garbage.
-2. **LLM-assisted** – Optional smart layer. Asks an LLM: "Is this worth money?" Data gets sanitized before any LLM sees it.
-3. **Hybrid** – Rules first, LLM for edge cases. Best of both.
+**What gets filtered:** Trace spans only. Logs and metrics are passed through unfiltered (span filtering is where the cost savings are).
 
-OpenTelemetry compatible. Plugs into your existing stack. No vendor lock-in.
+### Filtering Tiers (in order)
 
-## Goals
+| Tier | Decision | What It Does |
+|------|----------|-------------|
+| 1 | DROP | Health checks, readiness probes, favicon, OPTIONS |
+| 2 | PASS | Errors (100% kept, always) |
+| 3 | PASS | Slow requests >1s (100% kept) |
+| 4 | PASS | Related spans in important traces (context preserved) |
+| 5 | PASS | First occurrence of any pattern |
+| 6 | SUMMARIZE | High-volume patterns reduced to ~1% representative sample |
+| 7 | SAMPLE | LLM-informed rate (if LLM enabled, async, never blocks) |
+| 8 | SAMPLE | Adaptive sampling based on volume/error rate |
 
-- **Bounce 80–99% of telemetry noise** before it costs you
-- **OpenTelemetry native** – works with what you already have
-- **Optional LLM brain** – smart decisions, sanitized inputs
-- **Multi-language agents** – Python and Go to start
-- **Local buffer fallback** – network dies, data survives
-- **Simple dark dashboard** – see what's getting bounced in real-time
-- **Zero corporate bullshit** – MIT licensed, no tracking, no phone-home
+### Guarantees
+
+- 100% of errors kept
+- 100% of slow requests kept
+- First occurrence of every pattern kept
+- Trace context preserved (parent important = children kept)
+- Never below 1% sampling for any pattern
 
 ## Quick Start
 
 ```bash
-# Clone it
+# Clone
 git clone https://github.com/ChaosKyle/telemetrybouncer.git
 cd telemetrybouncer
 
-# Configure it
+# Install
+pip install -r requirements.txt
+
+# Configure
 cp bouncer.yaml.example bouncer.yaml
-# Edit bouncer.yaml with your settings
+# Edit bouncer.yaml: set server.upstream to your backend
 
-# Run it (Python agent)
-pip install -r agents/python/requirements.txt
-python agents/python/bouncer.py
-
-# Or run the Go agent
-cd agents/go
-go run main.go
+# Run
+python -m telemetrybouncer
 ```
+
+This starts:
+- **OTLP/gRPC** listener on `:4317` (point your OTel Collector here)
+- **Dashboard** on `:9090` (stats, live filtering view)
 
 See [docs/quickstart.md](docs/quickstart.md) for the full guide.
 
-## DevSecOps Agent
+## Configuration
 
-**Critiques every commit to protect the vision. Built mean. Built thorough.**
+One config file: `bouncer.yaml`. All keys are validated on startup. Unknown keys cause a startup error (no silent config drift).
 
-The DevSecOps agent runs on every commit and mercilessly checks for:
-- **Security vulnerabilities** - Secrets, injection attacks, insecure code
-- **Tracking violations** - Analytics, phone-home (violates "no tracking" principle)
-- **Philosophy violations** - Corporate bullshit, vendor lock-in, data ownership issues
-- **Code quality** - Debug code, TODOs, empty exception handlers
+```yaml
+server:
+  grpc_port: 4317
+  dashboard_port: 9090
+  upstream: "your-backend:4317"
 
-```bash
-# Install the git hook
-./agents/python/setup_devsecops.sh
+sampling:
+  base_sample_rate: 0.10
+  error_sample_rate: 1.0       # Never drop errors
+  slow_threshold_ms: 1000      # Keep slow requests
+  always_keep_first: true
+  preserve_trace_context: true
 
-# Now every commit gets critiqued automatically
-git commit -m "your changes"
+  always_drop_patterns:        # Regex, case-insensitive
+    - "^health"
+    - "kube-probe"
+    - "favicon\\.ico"
+
+  always_pass_patterns:
+    - "error"
+    - "fatal"
+    - "timeout"
+
+llm:
+  enabled: false               # Optional, async, never blocks
+  endpoint: ""                 # e.g. Ollama: http://localhost:11434/api/generate
+
+sanitize:
+  enabled: true                # Strip PII before LLM sees data
 ```
 
-See [docs/devsecops.md](docs/devsecops.md) for full documentation.
+See [bouncer.yaml.example](bouncer.yaml.example) for all options.
 
 ## Lab: See It In Action
 
-**Test Bouncer with real telemetry from OpenTelemetry Demo.**
+Test Bouncer with real telemetry from the OpenTelemetry Demo:
 
 ```bash
 cd lab
 ./start.sh
 
-# Open in browser:
-# - http://localhost:8080  - OTel Demo (generate traffic)
-# - http://localhost:9090  - Bouncer dashboard (watch savings)
-# - http://localhost:16686 - Jaeger (what survived)
-
-# Generate load and check savings
-./generate_load.sh 60
-./check_savings.sh
-
-# Clean up
-./stop.sh
+# Open:
+#   http://localhost:8080  - OTel Demo shop (generates traffic)
+#   http://localhost:9090  - Bouncer dashboard (watch filtering)
+#   http://localhost:16686 - Jaeger (what survived)
 ```
 
-Smart filtering with guarantees: 100% errors kept, trace context preserved, never below 1% sampling. Expected reduction: **40-70%** while keeping full debugging value.
-
 See [lab/README.md](lab/README.md) for full lab documentation.
+
+## Supported Protocols
+
+| Protocol | Status | Notes |
+|----------|--------|-------|
+| OTLP/gRPC traces | Supported | Full filtering with SmartBouncer |
+| OTLP/gRPC logs | Pass-through | Forwarded unfiltered |
+| OTLP/gRPC metrics | Pass-through | Forwarded unfiltered |
+| OTLP/HTTP | Not implemented | Use gRPC |
+
+## Project Structure
+
+```
+telemetrybouncer/          # Canonical Python package
+  __init__.py
+  config.py                # Typed, validated config
+  engine.py                # SmartBouncer decision engine
+  server.py                # OTLP proxy + dashboard server
+  llm.py                   # Optional async LLM layer
+  sanitize.py              # PII sanitizer
+  __main__.py              # CLI entrypoint
+tests/                     # Unit and integration tests
+lab/                       # Docker-based test lab with OTel Demo
+examples/                  # Demo/experimental code (Go agent, simple bouncer)
+```
+
+## LLM Layer (Optional)
+
+The LLM layer is **optional and async**. It never blocks the hot path:
+1. Cache lookup (microseconds)
+2. Cache miss -> return default, queue pattern for LLM
+3. Background batch LLM inference
+4. Future spans get LLM-informed decision from cache
+
+Works with Ollama, OpenAI-compatible APIs, or any HTTP endpoint. Set `llm.endpoint` in config. Leave empty for pure rule-based filtering (recommended to start).
+
+## DevSecOps Agent
+
+Pre-commit hook that critiques every commit for security vulnerabilities, tracking violations, and philosophy violations:
+
+```bash
+./agents/python/setup_devsecops.sh
+```
+
+See [docs/devsecops.md](docs/devsecops.md) for documentation.
 
 ## Philosophy
 
 **You own the data. Not Datadog. Not New Relic. Not Grafana Cloud. Not us. YOU.**
 
-We don't want your telemetry. We don't phone home. We don't track shit. This tool exists to put you back in control of what leaves your infrastructure and what gets bounced at the door.
-
-The observability vendors got fat charging per-GB while you shipped debug logs to prod. Time to put those dumb agents on a leash.
+- Local-first, self-hostable
+- No tracking, no phone-home, no analytics
+- MIT licensed
+- No vendor lock-in
 
 ---
 
-**Built fast. Built mean. Pinning @elonmusk — ship harder.**
+**Built fast. Built mean.**

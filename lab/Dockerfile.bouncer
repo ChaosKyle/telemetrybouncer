@@ -1,34 +1,22 @@
 # Telemetry Bouncer - OTLP Proxy Container
-# Receives OTLP, bounces the noise, forwards the good shit
+# Receives OTLP/gRPC, filters traces, forwards survivors upstream
 
 FROM python:3.11-slim
 
 WORKDIR /app
 
 # Install dependencies
-COPY agents/python/requirements.txt /app/
-RUN pip install --no-cache-dir -r requirements.txt && \
-    pip install --no-cache-dir \
-        grpcio \
-        grpcio-tools \
-        opentelemetry-api \
-        opentelemetry-sdk \
-        opentelemetry-exporter-otlp \
-        opentelemetry-proto \
-        flask \
-        prometheus-client
+COPY requirements.txt /app/
+RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy bouncer code
-COPY agents/python/ /app/
-COPY prompts/ /app/prompts/
-COPY lab/bouncer_proxy.py /app/
+# Copy bouncer package
+COPY telemetrybouncer/ /app/telemetrybouncer/
 
-# Default config (mount your own)
+# Default config (mount your own via volume)
 COPY bouncer.yaml.example /app/bouncer.yaml
 
-EXPOSE 4317 4318 9090
+EXPOSE 4317 9090
 
 ENV PYTHONUNBUFFERED=1
-ENV BOUNCER_MODE=proxy
 
-CMD ["python", "bouncer_proxy.py"]
+CMD ["python", "-m", "telemetrybouncer", "-c", "/app/bouncer.yaml"]

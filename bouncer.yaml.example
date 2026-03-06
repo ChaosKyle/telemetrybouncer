@@ -1,68 +1,86 @@
 # Telemetry Bouncer Configuration
-# Copy to bouncer.yaml and edit with your values
+# Copy to bouncer.yaml and edit with your values.
+#
+# All keys are validated on startup. Unknown keys cause a startup error.
+# This prevents silent config drift.
 
-llm:
-  # Optional LLM endpoint for smart bounce decisions
-  # Leave empty to use rule-based only
-  endpoint: "http://localhost:11434/api/generate"
-  model: "llama3"
-  api_key: ""  # If your LLM needs auth
-  timeout_ms: 5000
+# Server settings
+server:
+  grpc_port: 4317          # OTLP/gRPC listener port
+  dashboard_port: 9090     # Dashboard and stats API port
+  upstream: "localhost:4317"  # Where to forward surviving telemetry
+  workers: 10              # gRPC thread pool size
 
-rules:
-  # Aggressiveness 1-10 (10 = bounce almost everything)
-  aggressive: 8
-  # Local buffer size before forced flush (MB)
-  max_buffer_mb: 512
-  # Drop logs below this level (DEBUG=10, INFO=20, WARN=30, ERROR=40)
-  min_log_level: 20
-  # Regex patterns to always bounce (noise gate)
-  always_bounce:
-    - "health.?check"
-    - "GET /favicon"
-    - "OPTIONS /"
+# Sampling configuration - the core filtering logic
+sampling:
+  # Base sample rate for normal traffic (10% = keep 1 in 10)
+  # Errors, slow requests, and first occurrences bypass this
+  base_sample_rate: 0.10
+  min_sample_rate: 0.01    # Never below 1% for any pattern
+  max_sample_rate: 1.0
+
+  # Error protection - errors are sacred, never drop them
+  error_sample_rate: 1.0   # 100% of errors kept
+  error_codes:
+    - 500
+    - 501
+    - 502
+    - 503
+    - 504
+
+  # Slow request protection
+  slow_threshold_ms: 1000  # Requests >1s always kept
+  slow_sample_rate: 1.0
+
+  # First occurrence protection
+  always_keep_first: true
+  first_occurrence_window_sec: 300  # 5 minute window
+
+  # Trace context preservation
+  # If a parent span is important, keep all children in that trace
+  preserve_trace_context: true
+  root_span_boost: 2.0     # 2x sample rate for root spans
+
+  # Adaptive volume reduction
+  high_volume_threshold: 1000
+  volume_reduction_factor: 0.5
+
+  # High-volume reduction (SUMMARIZE tier)
+  # After this many identical patterns, reduce to summary_sample_rate.
+  # Note: this keeps a representative sample, it does NOT aggregate spans.
+  summarize_after_count: 100
+  summary_sample_rate: 0.01  # Keep 1% as representative
+
+  # True garbage - always drop (regex patterns, case-insensitive)
+  always_drop_patterns:
+    - "^health"
+    - "^readiness"
+    - "^liveness"
     - "kube-probe"
-  # Regex patterns to always allow (VIP list)
-  always_allow:
-    - "ERROR"
-    - "FATAL"
-    - "panic"
+    - "OPTIONS\\s+/"
+    - "favicon\\.ico"
+
+  # VIP patterns - always pass (regex patterns, case-insensitive)
+  always_pass_patterns:
+    - "error"
     - "exception"
+    - "panic"
+    - "fatal"
+    - "crash"
+    - "timeout"
+    - "failed"
 
-exporters:
-  - name: "otlp"
-    config:
-      endpoint: "http://localhost:4317"
-      insecure: true
-  - name: "stdout"
-    config:
-      pretty: true
+# Optional LLM layer for smart decisions
+# Leave endpoint empty to use rule-based only (recommended to start)
+# LLM decisions are async and never block the hot path
+llm:
+  enabled: false
+  endpoint: ""              # e.g. "http://localhost:11434/api/generate" for Ollama
+  model: "llama3"
+  api_key: ""
+  timeout_ms: 5000
+  cache_ttl_seconds: 3600
 
-features:
-  # Sanitize PII/secrets before LLM sees anything
-  sanitize: true
-  # Enable local buffer for network failures
-  buffer_enabled: true
-  # Dashboard metrics endpoint
-  metrics_port: 9090
-
-devsecops:
-  # DevSecOps agent settings
-  strict: true
-  # Block commits with hardcoded secrets
-  block_on_secrets: true
-  # Block commits with tracking/analytics code
-  block_on_tracking: true
-  # Block commits violating project philosophy
-  block_on_philosophy_violations: true
-  # Files to exclude from analysis (docs, examples, tests, agent internals)
-  exclude_paths:
-    - "*.md"
-    - "docs/*"
-    - "*.example"
-    - "prompts/*.json"
-    - "*test*.py"
-    - "*test*.sh"
-    - "*_test.go"
-    - "sanitize.py"    # Contains test examples
-    - "devsecops.py"   # Contains detection patterns (self-reference)
+# PII sanitization (applied before LLM sees any data)
+sanitize:
+  enabled: true

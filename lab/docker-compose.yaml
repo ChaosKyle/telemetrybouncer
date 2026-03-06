@@ -13,15 +13,11 @@ services:
       dockerfile: lab/Dockerfile.bouncer
     ports:
       - "4317:4317"   # OTLP gRPC receiver
-      - "4318:4318"   # OTLP HTTP receiver
-      - "9090:9090"   # Dashboard/metrics
+      - "9090:9090"   # Dashboard/stats/metrics
     volumes:
       - ./bouncer-config.yaml:/app/bouncer.yaml:ro
-      - ../prompts:/app/prompts:ro
     environment:
-      - BOUNCER_MODE=proxy
       - BOUNCER_UPSTREAM=jaeger:4317
-      - BOUNCER_LOG_LEVEL=info
     depends_on:
       - jaeger
     networks:
